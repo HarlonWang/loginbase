@@ -203,6 +203,27 @@ describe("POST /auth/guest", () => {
     expect((await guest(app, "8.8.8.8")).status).toBe(200);
   });
 
+  it("限流计数写失败 → 请求照常成功，不让客户端重试再建一个账号", async () => {
+    const kv = new Proxy(env.EMAIL_CODES, {
+      get(target, prop) {
+        if (prop === "put") {
+          return async (key: string, ...rest: unknown[]) => {
+            if (key.startsWith("rl:guest:")) throw new Error("KV PUT failed: 429 Too Many Requests");
+            return (target.put as (...a: unknown[]) => Promise<void>)(key, ...rest);
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const { app, events } = makeLogin({ kv });
+    const res = await guest(app);
+    expect(res.status).toBe(200);
+    expect((await res.json<Tokens>()).accessToken).toBeTruthy();
+    expect(await sessionCount()).toBe(1);
+    expect(events.map((e) => [e.event, e.outcome])).toEqual([["guest_session", "ok"]]);
+  });
+
   it("与发码的 IP 限流各自计数", async () => {
     const { app } = makeLogin();
     await env.EMAIL_CODES.put("rl:ip:7.7.7.7", "10", { expirationTtl: 3600 });
@@ -295,6 +316,35 @@ describe("POST /auth/code/verify 带 Bearer", () => {
         return signAccessToken(env.JWT_SECRET, "u-exp", sessionId, -10);
       },
     ],
+    // 以下 token 本身签名有效、未过期，受保护端点会放行；验码要多查一次会话
+    [
+      "会话已吊销（登出或已被轮换）的 token",
+      async () => {
+        const { sessionId } = await createSession(env.DB, { userId: "u-revoked" });
+        await env.DB.prepare("UPDATE sessions SET revoked_at = ? WHERE id = ?")
+          .bind(Date.now(), sessionId)
+          .run();
+        return signAccessToken(env.JWT_SECRET, "u-revoked", sessionId);
+      },
+    ],
+    [
+      "会话已过期的 token",
+      async () => {
+        const { sessionId } = await createSession(env.DB, {
+          userId: "u-old",
+          expiresAt: Date.now() - 1000,
+        });
+        return signAccessToken(env.JWT_SECRET, "u-old", sessionId);
+      },
+    ],
+    ["会话不存在的 token", async () => signAccessToken(env.JWT_SECRET, "u-x", "no-such-session")],
+    [
+      "sub 与会话归属不符的 token",
+      async () => {
+        const { sessionId } = await createSession(env.DB, { userId: "u-owner" });
+        return signAccessToken(env.JWT_SECRET, "u-other", sessionId);
+      },
+    ],
   ])("%s → 401，码不焚、不计错误次数、不调钩子", async (_name, makeToken) => {
     const { app, events, identities } = makeLogin();
     await storeCode(env.EMAIL_CODES, "keep@example.com", "555555");
@@ -316,6 +366,15 @@ describe("POST /auth/code/verify 带 Bearer", () => {
     const g = await newGuest(app);
     const retry = await verify(app, "keep@example.com", "555555", `Bearer ${g.accessToken}`);
     expect(retry.status).toBe(200);
+  });
+
+  it.each(["bearer", "BEARER", "BeArEr"])("方案名 %s 不分大小写，照样绑定", async (scheme) => {
+    const { app, identities } = makeLogin();
+    const g = await newGuest(app);
+    await storeCode(env.EMAIL_CODES, "case@example.com", "666666");
+    const res = await verify(app, "case@example.com", "666666", `${scheme} ${g.accessToken}`);
+    expect(res.status).toBe(200);
+    expect(identities[0].currentUserId).toBe(g.userId);
   });
 
   it("Bearer 有效但验证码错 → 走原有的错误分支", async () => {

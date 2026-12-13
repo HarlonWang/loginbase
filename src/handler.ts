@@ -131,16 +131,29 @@ export function createAuthApp<TEnv>(
     // 静默忽略坏 token 会把「想绑定」悄悄变成「另建新号」，旧账号上的权益就此成孤儿；
     // 先判则码不焚、不计错误次数，客户端刷新令牌后可用同一个码重试。
     // 非 Bearer 的 Authorization 头视同未带：3.1.0 不读这个头，行为保持一致。
+    // 方案名不分大小写（RFC 9110）：这里认不出来不是报错而是静默按未带处理，代价是绑定悄悄丢失。
     // 裸 "Bearer"（token 为空，头值尾部空白会被运行时裁掉）按坏 token 处理，不当作未带。
     let currentUserId: string | undefined;
     const authorization = c.req.header("Authorization");
-    if (authorization === "Bearer" || authorization?.startsWith("Bearer ")) {
+    if (authorization !== undefined && /^bearer(\s|$)/i.test(authorization)) {
       try {
         const payload = await verifyAccessToken(
           cfg(c).jwt.secret,
-          authorization.slice(7)
+          authorization.slice(6).trim()
         );
         if (typeof payload.sub !== "string" || !payload.sub) throw new Error("no sub");
+        // 比受保护端点多查一次会话：那边 access token 只在有效期内放行读写，泄露的后果随过期而止；
+        // 这里它决定邮箱绑到哪个账号，是永久性的。已登出、已轮换或已过期的会话不能再充当「当前账号」。
+        const session =
+          typeof payload.sid === "string" ? await findSession(cfg(c).db, payload.sid) : null;
+        if (
+          !session ||
+          session.user_id !== payload.sub ||
+          session.revoked_at !== null ||
+          (session.expires_at !== null && session.expires_at <= Date.now())
+        ) {
+          throw new Error("session not active");
+        }
         currentUserId = payload.sub;
       } catch {
         // 不记成 code_verify 的失败：码没被验，客户端会刷新令牌后自动重试
@@ -269,8 +282,9 @@ export function createAuthApp<TEnv>(
       sessionId,
       accessTtl(c)
     );
-    // 成功才计数：钩子失败不该消耗用户的额度
-    await recordGuest(cfg(c).kv, ip ?? "unknown");
+    // 成功才计数：钩子失败不该消耗用户的额度。计数失败不连累请求——账号与会话已经建好，
+    // 这时报错只会让客户端重试、再多建一个账号（KV 同一个键每秒只许写一次，同 IP 并发时会撞上）
+    await recordGuest(cfg(c).kv, ip ?? "unknown").catch(() => {});
 
     // 不发 login：游客建号不是登录，混进去会抬高登录漏斗与新增用户数
     track(c, { event: "guest_session", outcome: "ok", userId: guest.userId });
