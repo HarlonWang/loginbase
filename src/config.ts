@@ -26,6 +26,14 @@ export interface VerifiedIdentity {
    * 挂了多个验证邮箱、其中之一才是 App 账号邮箱的用户，只比对 `email` 会被误判为新人。
    */
   verifiedEmails?: string[];
+  /**
+   * 验码请求带了有效会话时，该会话的 userId（3.2.0 起，仅 email provider）。
+   * 这只是「调用方此刻以谁的身份在线」的事实，采不采纳由 App 决定——典型用法是
+   * 该用户还没有邮箱时把 `email` 绑到它身上并原样返回它，否则忽略。
+   * 出现的前提是调用方同时证明了两件事：持有该会话的令牌、能收到该邮箱的验证码。
+   * **不要用它覆盖已有邮箱。**
+   */
+  currentUserId?: string;
   requestMeta: RequestMeta;
 }
 
@@ -82,6 +90,26 @@ export type LinkResult = { ok: true } | { ok: false; reason: string };
 export type OnLinked = (
   identity: LinkedIdentity
 ) => Promise<LinkResult> | LinkResult;
+
+/**
+ * onGuest：**无凭证建号**的语义出口（3.2.0 起）。提供后才启用 `POST /guest`
+ * （未提供 → 404 not_configured，与 onLinked 同为默认关闭、显式启用）。
+ *
+ * 库不知道什么是「游客」：它只是给钩子返回的 userId 建一条普通会话。账号有没有邮箱、
+ * 未付费的游客给什么权益、何时清理，全由 App 裁决（docs/guest-design.md）。
+ * 抛错 → 500 internal；会话在钩子成功后才创建，不留孤儿 session。
+ */
+export interface GuestContext {
+  requestMeta: RequestMeta;
+}
+
+export interface GuestResult {
+  userId: string;
+  /** 原样透传进响应，形状归 App 所有（同 VerifiedResult.user） */
+  user?: unknown;
+}
+
+export type OnGuest = (ctx: GuestContext) => Promise<GuestResult> | GuestResult;
 
 /**
  * 账号删除（3.1.0 起）。提供后才启用 `/account/delete/code` 与 `/account/delete`
@@ -184,6 +212,8 @@ export interface LoginConfig {
   onVerified: OnVerified;
   /** 提供后才启用 link 端点（未提供 → 404 not_configured，默认关闭、显式启用） */
   onLinked?: OnLinked;
+  /** 提供后才启用 `POST /guest`（未提供 → 404 not_configured） */
+  onGuest?: OnGuest;
   accountDeletion?: AccountDeletionConfig;
   onEvent?: OnEvent;
   socials?: { github?: GithubSocialConfig };

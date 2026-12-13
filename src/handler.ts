@@ -15,7 +15,12 @@ import {
   resolveEmailLocale,
   warnEmailConfigOnce,
 } from "./email.js";
-import { checkSendRateLimit, recordSend } from "./rate_limit.js";
+import {
+  checkSendRateLimit,
+  recordSend,
+  checkGuestRateLimit,
+  recordGuest,
+} from "./rate_limit.js";
 import {
   createSession,
   hashRefreshToken,
@@ -26,7 +31,7 @@ import {
   revokeSession,
   revokeAllForUser,
 } from "./session.js";
-import { signAccessToken, ACCESS_TTL_SECONDS } from "./token.js";
+import { signAccessToken, verifyAccessToken, ACCESS_TTL_SECONDS } from "./token.js";
 import { createAuthMiddleware, type AuthVariables } from "./middleware.js";
 import { logEvent } from "./log.js";
 import { createTracker, clientOf, clientRequestMeta, type StatEvent } from "./stats.js";
@@ -34,7 +39,7 @@ import { trimmedField } from "./body.js";
 import { matchDemoAccount } from "./demo_account.js";
 import { registerGithubOauth } from "./plugins/github.js";
 import { registerAccountDeletion } from "./account.js";
-import type { LoginConfig, VerifiedResult } from "./config.js";
+import type { GuestResult, LoginConfig, VerifiedResult } from "./config.js";
 
 export function createAuthApp<TEnv>(
   getConfig: (env: TEnv) => LoginConfig,
@@ -121,6 +126,48 @@ export function createAuthApp<TEnv>(
     const email = trimmedField(body.email).toLowerCase();
     const code = trimmedField(body.code);
 
+    // 带着已有会话验码（3.2.0，docs/guest-design.md）：把会话的 userId 交给 onVerified 裁决
+    // 「绑到当前账号」还是「切到已有账号」。带了 Bearer 就必须有效，且**在读码之前判**——
+    // 静默忽略坏 token 会把「想绑定」悄悄变成「另建新号」，旧账号上的权益就此成孤儿；
+    // 先判则码不焚、不计错误次数，客户端刷新令牌后可用同一个码重试。
+    // 非 Bearer 的 Authorization 头视同未带：3.1.0 不读这个头，行为保持一致。
+    // 方案名不分大小写（RFC 9110）：这里认不出来不是报错而是静默按未带处理，代价是绑定悄悄丢失。
+    // 裸 "Bearer"（token 为空，头值尾部空白会被运行时裁掉）按坏 token 处理，不当作未带。
+    let currentUserId: string | undefined;
+    const authorization = c.req.header("Authorization");
+    if (authorization !== undefined && /^bearer(\s|$)/i.test(authorization)) {
+      const reject = () => {
+        // 不记成 code_verify 的失败：码没被验，客户端会刷新令牌后自动重试
+        track(c, { event: "code_verify_rejected", outcome: "invalid_session" });
+        return c.json({ error: "Invalid token" }, 401);
+      };
+      let sub: string;
+      let sid: unknown;
+      try {
+        const payload = await verifyAccessToken(
+          cfg(c).jwt.secret,
+          authorization.slice(6).trim()
+        );
+        if (typeof payload.sub !== "string" || !payload.sub) throw new Error("no sub");
+        ({ sub, sid } = payload);
+      } catch {
+        return reject();
+      }
+      // 比受保护端点多查一次会话：那边 access token 只在有效期内放行读写，泄露的后果随过期而止；
+      // 这里它决定邮箱绑到哪个账号，是永久性的。已登出、已轮换或已过期的会话不能再充当「当前账号」。
+      // 查询放在 try 外：D1 出错是服务端故障，照常抛成 500，不能说成令牌无效引客户端去刷新。
+      const session = typeof sid === "string" ? await findSession(cfg(c).db, sid) : null;
+      if (
+        !session ||
+        session.user_id !== sub ||
+        session.revoked_at !== null ||
+        (session.expires_at !== null && session.expires_at <= Date.now())
+      ) {
+        return reject();
+      }
+      currentUserId = sub;
+    }
+
     // 演示账号在 verify 无任何行为分叉；仅给事件补 meta.demo，
     // 否则审核员的登录会混进真实登录漏斗（code_verify 不带 userId，事后剔不掉）
     const isDemo = matchDemoAccount(cfg(c), email) !== null;
@@ -157,6 +204,7 @@ export function createAuthApp<TEnv>(
       verified = await cfg(c).onVerified({
         email,
         provider: "email",
+        ...(currentUserId !== undefined ? { currentUserId } : {}),
         requestMeta: { ip, userAgent, ...clientRequestMeta(clientOf(c)) },
       });
     } catch {
@@ -164,6 +212,7 @@ export function createAuthApp<TEnv>(
       return c.json({ error: "internal" }, 500);
     }
 
+    // 带 Bearer 时旧会话不动：响应丢了客户端还握着旧令牌，吊销它只会把人被动登出
     const { sessionId, refreshToken } = await createSession(cfg(c).db, {
       userId: verified.userId,
       userAgent,
@@ -186,6 +235,10 @@ export function createAuthApp<TEnv>(
       provider: "email",
       userId: verified.userId,
       ...(verified.isNewUser !== undefined ? { isNewUser: verified.isNewUser } : {}),
+      // 库不裁决绑定还是切换，只如实记下钩子返回的是不是同一个人
+      ...(currentUserId !== undefined
+        ? { meta: { continued: verified.userId === currentUserId ? "same" : "switched" } }
+        : {}),
     });
 
     return c.json({
@@ -193,6 +246,59 @@ export function createAuthApp<TEnv>(
       refreshToken,
       ...(verified.user !== undefined ? { user: verified.user } : {}),
       ...(verified.isNewUser !== undefined ? { isNewUser: verified.isNewUser } : {}),
+    });
+  });
+
+  // 无凭证建会话（3.2.0，docs/guest-design.md）。提供 onGuest 后才启用。
+  // 不幂等：丢回执后重试会多建一个账号，它没有凭证指向、也没有权益，由 App 清理。
+  auth.post("/guest", async (c) => {
+    const onGuest = cfg(c).onGuest;
+    if (!onGuest) return c.json({ error: "not_configured" }, 404);
+
+    const ip = c.req.header("CF-Connecting-IP") ?? undefined;
+    const rl = await checkGuestRateLimit(cfg(c).kv, ip ?? "unknown");
+    if (!rl.allowed) {
+      track(c, { event: "rate_limited", outcome: rl.layer, meta: { endpoint: "guest" } });
+      return c.json(
+        { error: "too_many_requests", retryAfterSeconds: rl.retryAfterSeconds },
+        429
+      );
+    }
+
+    const userAgent = c.req.header("User-Agent") ?? undefined;
+    let guest: GuestResult;
+    try {
+      guest = await onGuest({
+        requestMeta: { ip, userAgent, ...clientRequestMeta(clientOf(c)) },
+      });
+    } catch {
+      track(c, { event: "guest_session", outcome: "internal" });
+      return c.json({ error: "internal" }, 500);
+    }
+
+    const { sessionId, refreshToken } = await createSession(cfg(c).db, {
+      userId: guest.userId,
+      userAgent,
+      ip,
+      expiresAt: sessionExpiry(c),
+    });
+    const accessToken = await signAccessToken(
+      cfg(c).jwt.secret,
+      guest.userId,
+      sessionId,
+      accessTtl(c)
+    );
+    // 成功才计数：钩子失败不该消耗用户的额度。计数失败不连累请求——账号与会话已经建好，
+    // 这时报错只会让客户端重试、再多建一个账号（KV 同一个键每秒只许写一次，同 IP 并发时会撞上）
+    await recordGuest(cfg(c).kv, ip ?? "unknown").catch(() => {});
+
+    // 不发 login：游客建号不是登录，混进去会抬高登录漏斗与新增用户数
+    track(c, { event: "guest_session", outcome: "ok", userId: guest.userId });
+
+    return c.json({
+      accessToken,
+      refreshToken,
+      ...(guest.user !== undefined ? { user: guest.user } : {}),
     });
   });
 
