@@ -3,6 +3,9 @@ const EMAIL_WINDOW_SECONDS = 600;
 const EMAIL_MAX_IN_WINDOW = 3;
 const IP_WINDOW_SECONDS = 3600;
 const IP_MAX_IN_WINDOW = 10;
+// 游客建号（3.2.0）：与发码的 IP 层同数值、独立计数——发码多不该挤占建号额度，反之亦然
+const GUEST_IP_WINDOW_SECONDS = 3600;
+const GUEST_IP_MAX_IN_WINDOW = 10;
 
 export interface RateLimitResult {
   allowed: boolean;
@@ -50,4 +53,22 @@ export async function recordSend(
   const ipKey = `rl:ip:${ip}`;
   const ipCount = parseInt((await kv.get(ipKey)) ?? "0", 10);
   await kv.put(ipKey, String(ipCount + 1), { expirationTtl: IP_WINDOW_SECONDS });
+}
+
+/** `POST /guest` 的限流：单 IP 一层。无凭证的写接口，这是库内唯一的防线。 */
+export async function checkGuestRateLimit(
+  kv: KVNamespace,
+  ip: string
+): Promise<RateLimitResult> {
+  const count = parseInt((await kv.get(`rl:guest:ip:${ip}`)) ?? "0", 10);
+  if (count >= GUEST_IP_MAX_IN_WINDOW) {
+    return { allowed: false, retryAfterSeconds: GUEST_IP_WINDOW_SECONDS, layer: "ip" };
+  }
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+
+export async function recordGuest(kv: KVNamespace, ip: string): Promise<void> {
+  const key = `rl:guest:ip:${ip}`;
+  const count = parseInt((await kv.get(key)) ?? "0", 10);
+  await kv.put(key, String(count + 1), { expirationTtl: GUEST_IP_WINDOW_SECONDS });
 }

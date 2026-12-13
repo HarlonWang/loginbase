@@ -1,6 +1,6 @@
 # 游客会话设计（3.2.0）
 
-> 2026-12-13 定稿，**未实现**。定稿后协议部分并入 [protocol.md](protocol.md)，本文留作决策背景。
+> 2026-12-13 定稿，服务端已实现（3.2.0）。协议以 [protocol.md](protocol.md) 为准，本文留作决策背景。
 > 首个消费方是 Tono；TrendingAI 上 iOS 内购时复用。
 
 ## 1. 要解决的问题
@@ -42,9 +42,9 @@ App Store 审核 5.1.1(v)：购买「非账号绑定」的内购前不能强制�
 
 | `Authorization` 头 | 行为 |
 |---|---|
-| 不带 | 与 3.1.0 完全一致 |
-| 带且有效 | 把令牌的 `sub` 作为 `currentUserId` 交给 `onVerified`，其余流程不变 |
-| 带但无效或过期 | `401 { "error": "Invalid token" }`，**在读验证码之前判定**：码不焚、不计错误次数，客户端刷新令牌后可用同一个码重试 |
+| 不带，或不是 `Bearer` 方案 | 与 3.1.0 完全一致 |
+| `Bearer` 且有效 | 把令牌的 `sub` 作为 `currentUserId` 交给 `onVerified`，其余流程不变 |
+| `Bearer` 但无效、过期或为空 | `401 { "error": "Invalid token" }`，**在读验证码之前判定**：码不焚、不计错误次数，客户端刷新令牌后可用同一个码重试 |
 
 带有效 Bearer 时的后续：
 
@@ -71,6 +71,7 @@ App Store 审核 5.1.1(v)：购买「非账号绑定」的内购前不能强制�
 | `guest_session` | `/guest` 成功或 `onGuest` 抛错 | outcome 为 `ok` / `internal`；不计入 `login`，游客建号不是登录 |
 | `rate_limited` | `/guest` 撞限流 | `meta.endpoint = "guest"` |
 | `login` | 带 Bearer 的 verify 成功 | 加 `meta.continued`：`same`（返回的 `userId` 与 Bearer 相同）/ `switched` |
+| `code_verify_rejected` | verify 的 Bearer 无效 | outcome 为 `invalid_session`。不记成 `code_verify` 的失败：码没被验，客户端会自动重试，记进去会拉低验码成功率 |
 
 ## 4. 服务端配置与钩子
 

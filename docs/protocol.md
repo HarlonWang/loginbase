@@ -2,7 +2,7 @@
 
 > **本文件是 API 契约的唯一权威**，只住服务端仓——客户端仓 `HarlonWang/loginbase-kmp` 只链接、不留副本。协议变更必须与服务端实现同 commit，并在客户端仓开跟进 issue、客户端版本落地前不关（2026-08-13 分仓后的纪律，见 CLAUDE.md 铁律与 design.md）。
 >
-> 协议版本以**服务端包版本**表达：本文对应 `loginbase@3.1.0`。客户端仓自有版本线（`0.1.0` 起），在其 README 声明对齐到哪个服务端版本，两端版本号不追求相等。
+> 协议版本以**服务端包版本**表达：本文对应 `loginbase@3.2.0`。客户端仓自有版本线（`0.1.0` 起），在其 README 声明对齐到哪个服务端版本，两端版本号不追求相等。
 >
 > 结构与决策背景见 [server-design.md](server-design.md)；本文只记 wire 层事实。
 
@@ -22,7 +22,7 @@
 
 | 载体 | 适用请求 | 字段 | 值域 |
 |---|---|---|---|
-| 请求头 `X-Client-Version` | 全部 App 直连端点（code/*、refresh、sessions、oauth/exchange、oauth/*/link/start） | App 版本 | `[0-9A-Za-z.+-]{1,32}` |
+| 请求头 `X-Client-Version` | 全部 App 直连端点（code/*、guest、refresh、sessions、oauth/exchange、oauth/*/link/start） | App 版本 | `[0-9A-Za-z.+-]{1,32}` |
 | 请求头 `X-Client-Platform` | 同上 | 平台 | `android` / `ios` / `web` / `desktop`（只认小写） |
 | 查询参数 `client_version` / `client_platform` | `GET /oauth/{provider}/start`（浏览器发出，带不了 App 的头） | 同上 | 同上 |
 
@@ -65,7 +65,7 @@
 
 ### POST /code/verify
 
-请求：`{ "email": string, "code": string }`
+请求：`{ "email": string, "code": string }`；可选带 `Authorization: Bearer {accessToken}`（3.2.0 起，见下方「带着已有会话验码」）。
 
 | 结果 | 状态码 | 响应 |
 |---|---|---|
@@ -74,9 +74,38 @@
 | 验证码不匹配（剩余尝试内） | 400 | `{ "error": "invalid_code" }` |
 | 第 5 次错误（码即焚） | 429 | `{ "error": "too_many_attempts" }` |
 | 业务侧 onVerified 失败 | 500 | `{ "error": "internal" }`（此时码已焚，需重新发码） |
+| 带了 Bearer 但无效或过期（3.2.0 起） | 401 | `{ "error": "Invalid token" }`（**码不焚、不计错误次数**，刷新令牌后可用同一个码重试） |
 
 - 验证码 6 位数字、600s 有效、验证成功即焚、累计 5 次错误即焚。
 - `isNewUser` / `user` 由消费方 App 的 `onVerified` 钩子返回值**原样透传**，形状归 App 所有（Tono 为 `{id, email, isPro, proExpiresAt, createdAt}`）；协议只保证 `accessToken`/`refreshToken` 两个字段。
+
+**带着已有会话验码（3.2.0 起）**——游客登录用（见下方 `POST /guest`）。请求体不变，区别只在 `Authorization` 头：
+
+| `Authorization` 头 | 行为 |
+|---|---|
+| 不带，或不是 `Bearer` 方案 | 与 3.1.0 完全一致 |
+| `Bearer` 且有效 | 把令牌的 `sub` 作为 `currentUserId` 交给消费方的 `onVerified`，其余流程不变 |
+| `Bearer` 但无效、过期或为空 | `401 Invalid token`，**在读验证码之前判定** |
+
+- `onVerified` 返回 `currentUserId` 本身即原地绑定（账号不变，多了邮箱），返回别的即切到另一个账号。**服务端库不比较、不裁决**，响应与普通 verify 同构，客户端无需区分两种结果。
+- 成功后签发的是一条**新会话**；Bearer 所属的旧会话不动（不吊销）。响应丢失时客户端仍可用旧令牌。
+- 坏 token 返回 401 而不是静默忽略：静默忽略会把「想绑定」悄悄变成「另建新号」，原账号上的权益成为孤儿。客户端应刷新令牌后重试；刷新判定会话已终结时，不带 Bearer 重试即退化为普通登录。
+
+### POST /guest（3.2.0 起，服务端提供 `onGuest` 后启用）
+
+**无凭证建立会话**，给「未注册也要在服务端有账号」的场景用（动因是 App Store 审核 5.1.1(v)：内购前不得强制注册）。请求体为空。会话与令牌同普通登录完全一致（同表、可刷新、可吊销）；服务端库不区分游客，账号有没有邮箱由消费方自己的用户档案表达。设计背景见 [guest-design.md](guest-design.md)。
+
+| 结果 | 状态码 | 响应 |
+|---|---|---|
+| 成功 | 200 | `{ "accessToken": string, "refreshToken": string, "user"?: object }`（与 verify 同构，无 `isNewUser`） |
+| 未提供 `onGuest` | 404 | `{ "error": "not_configured" }` |
+| 限流命中 | 429 | `{ "error": "too_many_requests", "retryAfterSeconds": number }` |
+| 业务侧 onGuest 失败 | 500 | `{ "error": "internal" }`（不留会话） |
+
+- 限流：单 IP 10 次/3600s，与发码的 IP 层同数值、**独立计数**；成功才计数。
+- **不幂等**：响应丢失后重试会多建一个账号。客户端在本地已有会话时不应调用。
+- 游客之后登录走 `/code/send` + 带 Bearer 的 `/code/verify`，没有单独的「绑定邮箱」端点。
+- 游客没有邮箱，`/account/delete/*` 对其返回 `404 account_not_found`；消费方不应向游客展示删号入口。
 
 ### 演示账号（服务端配置 `demoAccount` 后启用，默认不存在）
 
@@ -227,6 +256,9 @@ GitHub 回调，**login 与 link 共用**（GitHub OAuth App 的回调地址注�
 | `too_many_requests` | code/send | 429 |
 | `code_expired` / `invalid_code` | code/verify | 400 |
 | `too_many_attempts` | code/verify | 429 |
+| `Invalid token` | code/verify（带了 Bearer 但无效，3.2.0 起） | 401 |
+| `too_many_requests` | guest | 429 |
+| `not_configured` | guest（未提供 `onGuest`） | 404 |
 | `invalid_refresh_token` (+`reason`) | refresh | 401 |
 | `invalid_redirect` | oauth/github/start、oauth/github/link/start | 400 |
 | `invalid_state` | oauth/github/callback | 400 |
@@ -238,7 +270,7 @@ GitHub 回调，**login 与 link 共用**（GitHub OAuth App 的回调地址注�
 | `too_many_requests` | account/delete/code | 429 |
 | `code_expired` / `invalid_code` / `too_many_attempts` | account/delete | 400 / 400 / 429 |
 | `not_configured` | account/*（未配置 `accountDeletion`） | 404 |
-| `internal` | code/send、code/verify、oauth、account/* | 500 |
+| `internal` | code/send、code/verify、guest、oauth、account/* | 500 |
 | `Unauthorized` / `Invalid token` | Bearer 鉴权端点 | 401 |
 
 ## 服务端 KV 键位（实现事实，非客户端契约）
@@ -249,10 +281,13 @@ GitHub 回调，**login 与 link 共用**（GitHub OAuth App 的回调地址注�
 | `delete_code:{email}` | 600s | 删号验证码，形状同上（3.1.0 起） |
 | `cooldown:{email}` | 60s | 发码冷却 |
 | `rl:email:{email}` / `rl:ip:{ip}` | 600s / 3600s | 发码计数 |
+| `rl:guest:ip:{ip}` | 3600s | 游客建号计数（3.2.0 起） |
 | `oauth:state:{state}` | 600s | OAuth state（单次） |
 | `oauth:otc:{otc}` | 60s | 一次性授权码载荷（单次） |
 
 ## 版本历史
+
+- **3.2.0**（2026-12）：新增**可选**端点 `POST /guest`（无凭证建会话，服务端提供 `onGuest` 后启用）；`POST /code/verify` 接受**可选** Bearer，有效时把会话的 `userId` 作为 `currentUserId` 交给 `onVerified`。动因是 App Store 审核 5.1.1(v) 要求内购前注册可选，设计见 [guest-design.md](guest-design.md)。**wire 向后兼容、错误码零新增**：未提供 `onGuest` 时新端点 404；不带 Bearer 的 verify 与 3.1.0 逐项一致；老服务端不读 verify 的 `Authorization` 头，但没有 `/guest` 也就建不出游客会话，故客户端可先于服务端发布。唯一的行为差异：此前 verify 忽略 `Authorization` 头，现在带了 `Bearer` 却无效会得到 401。
 
 - **3.1.0**（2026-10）：新增**可选**账号删除端点 `POST /account/delete/code` 与 `POST /account/delete`（见上方「账号删除」节），服务端配置 `accountDeletion` 后启用。动因是 App Store 审核 5.1.1(v) 要求 App 内可删号。**wire 向后兼容**：既有端点零变更，未配置时新端点 404。邮件模板的 `TemplateContext` 新增 `purpose`（`sign_in` / `delete_account`），内置 en/zh 据此换文案；消费方自定义模板不读它也能用，只是删号邮件沿用登录文案。
 
