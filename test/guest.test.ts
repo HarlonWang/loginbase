@@ -368,6 +368,31 @@ describe("POST /auth/code/verify 带 Bearer", () => {
     expect(retry.status).toBe(200);
   });
 
+  it("查会话时数据库出错 → 500 而不是 401，码不焚", async () => {
+    const db = new Proxy(env.DB, {
+      get(target, prop) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (sql.includes("FROM sessions WHERE id")) throw new Error("D1_ERROR: timeout");
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const { app, identities, events } = makeLogin({ db });
+    const { sessionId } = await createSession(env.DB, { userId: "u-db" });
+    const token = await signAccessToken(env.JWT_SECRET, "u-db", sessionId);
+    await storeCode(env.EMAIL_CODES, "db@example.com", "777777");
+
+    const res = await verify(app, "db@example.com", "777777", `Bearer ${token}`);
+    expect(res.status).toBe(500);
+    expect(await readCode(env.EMAIL_CODES, "db@example.com")).toMatchObject({ code: "777777", attempts: 0 });
+    expect(identities).toHaveLength(0);
+    expect(events.map((e) => e.event)).not.toContain("code_verify_rejected");
+  });
+
   it.each(["bearer", "BEARER", "BeArEr"])("方案名 %s 不分大小写，照样绑定", async (scheme) => {
     const { app, identities } = makeLogin();
     const g = await newGuest(app);

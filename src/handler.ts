@@ -136,30 +136,36 @@ export function createAuthApp<TEnv>(
     let currentUserId: string | undefined;
     const authorization = c.req.header("Authorization");
     if (authorization !== undefined && /^bearer(\s|$)/i.test(authorization)) {
+      const reject = () => {
+        // 不记成 code_verify 的失败：码没被验，客户端会刷新令牌后自动重试
+        track(c, { event: "code_verify_rejected", outcome: "invalid_session" });
+        return c.json({ error: "Invalid token" }, 401);
+      };
+      let sub: string;
+      let sid: unknown;
       try {
         const payload = await verifyAccessToken(
           cfg(c).jwt.secret,
           authorization.slice(6).trim()
         );
         if (typeof payload.sub !== "string" || !payload.sub) throw new Error("no sub");
-        // 比受保护端点多查一次会话：那边 access token 只在有效期内放行读写，泄露的后果随过期而止；
-        // 这里它决定邮箱绑到哪个账号，是永久性的。已登出、已轮换或已过期的会话不能再充当「当前账号」。
-        const session =
-          typeof payload.sid === "string" ? await findSession(cfg(c).db, payload.sid) : null;
-        if (
-          !session ||
-          session.user_id !== payload.sub ||
-          session.revoked_at !== null ||
-          (session.expires_at !== null && session.expires_at <= Date.now())
-        ) {
-          throw new Error("session not active");
-        }
-        currentUserId = payload.sub;
+        ({ sub, sid } = payload);
       } catch {
-        // 不记成 code_verify 的失败：码没被验，客户端会刷新令牌后自动重试
-        track(c, { event: "code_verify_rejected", outcome: "invalid_session" });
-        return c.json({ error: "Invalid token" }, 401);
+        return reject();
       }
+      // 比受保护端点多查一次会话：那边 access token 只在有效期内放行读写，泄露的后果随过期而止；
+      // 这里它决定邮箱绑到哪个账号，是永久性的。已登出、已轮换或已过期的会话不能再充当「当前账号」。
+      // 查询放在 try 外：D1 出错是服务端故障，照常抛成 500，不能说成令牌无效引客户端去刷新。
+      const session = typeof sid === "string" ? await findSession(cfg(c).db, sid) : null;
+      if (
+        !session ||
+        session.user_id !== sub ||
+        session.revoked_at !== null ||
+        (session.expires_at !== null && session.expires_at <= Date.now())
+      ) {
+        return reject();
+      }
+      currentUserId = sub;
     }
 
     // 演示账号在 verify 无任何行为分叉；仅给事件补 meta.demo，
