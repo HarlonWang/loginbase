@@ -55,7 +55,8 @@ export function registerAccountDeletion<TEnv>(
       return c.json({ error: "internal" }, 500);
     }
     if (!email) {
-      track(c, { event, outcome: "account_not_found", userId });
+      // 账号可能刚删（access token 到期前仍能调）：同删除成功，ID 不落表
+      track(c, { event, outcome: "account_not_found", hookOnly: { userId } });
       return c.json({ error: "account_not_found" }, 404);
     }
     if (!check.ok) {
@@ -164,7 +165,8 @@ export function registerAccountDeletion<TEnv>(
     }
 
     await deleteAllForUser(cfg(c).db, userId);
-    track(c, { event: "account_delete", outcome: "ok", userId });
+    // 此刻消费方已清完该用户的事件：再带 userId 落表，等于把已删账号的 ID 写回去。只给 onEvent
+    track(c, { event: "account_delete", outcome: "ok", hookOnly: { userId } });
     return c.body(null, 204);
   });
 }

@@ -239,6 +239,7 @@
 | `refresh` | `ok` / `rescued` / `reuse_revoked` / `guardrail_revoked` / `invalid` | user_id、family_id | **F2** | 已有三个异常 outcome，**缺 `ok`**（F2 至今没有分母） |
 | `rate_limited` | `cooldown` / `email` / `ip` | endpoint | H1 | 新增（2026-08-17 追加，见 6.10） |
 | `session_revoked` | `current` / `all` | user_id | F8 | 新增（同上） |
+| `account_delete_code` / `account_delete` | `ok` / `blocked` / `account_not_found` / `internal`；后者另有 `code_not_found` / `invalid_code` / `too_many_attempts` | user_id、meta.reason（仅 `blocked`） | — | 3.1.0 新增；3.2.1 起 `account_delete` 的 `ok` 与两者的 `account_not_found` **不落 user_id**（账号已删，只给 `onEvent`） |
 
 要点：
 

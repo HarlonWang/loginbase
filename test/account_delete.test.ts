@@ -1,9 +1,10 @@
 // 账号删除（3.1.0）：/account/delete/code + /account/delete
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:workers";
+import { flushEvents } from "@whlong/eventbase";
 import { createLogin, storeCode, readCode } from "../src/index";
 import type { AccountDeletionConfig, DeletionContext, LoginConfig } from "../src/index";
-import { initDb, wipeKv, createTestUser, mailer, sentMessage } from "./helpers";
+import { initDb, initEventsDb, wipeKv, createTestUser, mailer, sentMessage } from "./helpers";
 
 function makeLogin(overrides: Partial<LoginConfig> = {}) {
   return createLogin<Cloudflare.Env>((e) => ({
@@ -119,6 +120,39 @@ describe("账号删除", () => {
     expect(await sessionCount(u.userId)).toBe(0);
     expect(await sessionCount(other.userId)).toBe(1);
     expect(await readCode(env.EMAIL_CODES, "a@x.com", "delete_account")).toBeNull();
+  });
+
+  it("删除成功与账号已不存在的事件落表时不带 user_id，onEvent 仍收到", async () => {
+    await initEventsDb();
+    await env.DB.prepare("DELETE FROM events").run();
+    const seen: Record<string, unknown>[] = [];
+    const { app } = makeLogin({
+      accountDeletion: deletion(),
+      stats: { db: env.DB },
+      onEvent: (e) => seen.push(e),
+    });
+    const u = await createTestUser("a@x.com");
+    await storeCode(env.EMAIL_CODES, "a@x.com", "123456", "delete_account");
+    await post(app, "/account/delete", u.accessToken, { code: "000000" });
+    expect((await post(app, "/account/delete", u.accessToken, { code: "123456" })).status).toBe(204);
+    // access token 到期前仍有效：旧端再点一次删除，不得把已删账号的 ID 又写回事件表
+    expect((await post(app, "/account/delete", u.accessToken, { code: "123456" })).status).toBe(404);
+    await flushEvents();
+
+    const { results } = await env.DB.prepare(
+      "SELECT user_id, json_extract(props, '$.outcome') AS outcome, props FROM events WHERE name = 'account_delete' ORDER BY id"
+    ).all<{ user_id: string | null; outcome: string; props: string }>();
+    expect(results.map((e) => [e.outcome, e.user_id])).toEqual([
+      ["invalid_code", u.userId],
+      ["ok", null],
+      ["account_not_found", null],
+    ]);
+    expect(results.slice(1).some((e) => e.props.includes(u.userId))).toBe(false);
+    expect(seen.map((e) => [e.outcome, e.userId])).toEqual([
+      ["invalid_code", u.userId],
+      ["ok", u.userId],
+      ["account_not_found", u.userId],
+    ]);
   });
 
   it("登录码不能用来删号", async () => {
